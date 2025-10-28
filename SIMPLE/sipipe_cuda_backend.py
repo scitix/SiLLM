@@ -17,6 +17,8 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils import weak_ref_tensors
 
+from vllm.distributed.parallel_state import get_pp_group
+
 logger = init_logger(__name__)
 CO_GREEN = "\033[32m"
 CO_RESET = "\033[0m"
@@ -44,7 +46,19 @@ class SiPipeCUDAPiecewiseBackend(CUDAPiecewiseBackend):
         if piecewise_compile_index == 0:
             logger.info(f"{CO_GREEN}Using SiPipeCUDAPiecewiseBackend (total_piecewise={total_piecewise_compiles}){CO_RESET}")
 
-        self.gi = 1 
+        self.gi = 1
+        # self.gi = (1 + self.pp_stage_idx) % 2
+        if get_pp_group().is_last_rank:
+            self.gi = 0
+            
+
+    def _rng(self, t):
+        st = t.untyped_storage(); base = st.data_ptr()
+        off = t.storage_offset() * t.element_size()
+        nb  = t.numel() * t.element_size()
+        return (base + off, base + off + nb - 1)
+        
+        # return (tuple(t.size()), tuple(t.stride()))
 
     def capture(self, *args) -> Any:
         self.concrete_size_entries = self.concrete_size_entries_arr[sipipe.cudagraph_capture_stage]
@@ -67,6 +81,7 @@ class SiPipeCUDAPiecewiseBackend(CUDAPiecewiseBackend):
     def __call__(self, *args) -> Any:
         if sipipe.cudagraph_capture_stage == 2:
             self.gi = 1 - self.gi
+            # self.gi = 0
             self.concrete_size_entries = self.concrete_size_entries_arr[self.gi]
             return super().__call__(*args)
         else:

@@ -232,10 +232,11 @@ class BICI:
         self.req_recv.put(torch.distributed.irecv(self.size_tensor, src, group=self.cpu_group, tag=self.tag))
         
 class BICL:
-    def __init__(self, ring_size, batch, vocab, ring_lock, prod, rank, size, tp, sampler_per_runner, row_wise=True):
+    def __init__(self, ring_name, ring_size, batch, vocab, ring_lock, prod, rank, size, tp, sampler_per_runner, row_wise=True):
         # batch = max(1024, batch)
         slot_size = batch * vocab
-        self.ring_name = "sipipe_hidden"
+        # self.ring_name = "sipipe_hidden"
+        self.ring_name = ring_name
         self.ring_meta = self.ring_name + "_meta"
         self.ring_size = ring_size
         self.batch = batch
@@ -453,7 +454,228 @@ class BICL:
                 end_1 = int(min(offset + batch_per_rank, shape_1))
                 end   = min(end_1, start + batch_per_sampler)
                 if end > start:
-                    ret = torch.from_numpy(self.data_channel[self.curr_slot]).reshape(self.vocab, -1)[:, start:end]
+                    ret = torch.from_numpy(self.data_channel[self.curr_slot][0:shape_0*shape_1*self.tp]).reshape(self.vocab, -1)[:, start:end]
+            for r in range(self.tp):
+                fcntl.flock(self.slot_locks[r][self.curr_slot], fcntl.LOCK_UN)
+            self.curr_slot = (self.curr_slot + 1) % self.ring_size
+        return ret, start, end
+    
+    
+class BICT:
+    def __init__(self, ring_name, ring_size, batch, vocab, ring_lock, prod, rank, size, tp, sampler_per_runner, row_wise=True):
+        # batch = max(1024, batch)
+        slot_size = batch * vocab
+        # self.ring_name = "sipipe_hidden"
+        self.ring_name = ring_name
+        self.ring_meta = self.ring_name + "_meta"
+        self.ring_size = ring_size
+        self.batch = batch
+        self.vocab = vocab
+        self.slot_size = slot_size
+        self.ring_lock = ring_lock
+        self.ring_head = prod
+        self.elem_size = 4
+        self.curr_slot = 0
+        self.rank = rank
+        self.size = size
+        self.tp   = tp
+        self.sampler_per_runner = sampler_per_runner
+        self.min_batch_per_rank = 16
+        self.row_wise = row_wise
+        self.slot_locks = None
+
+        if self.ring_head == True:
+            self.stream = torch.cuda.Stream()
+            self.pinned_tensor = torch.full((self.batch, self.vocab), 0.1, dtype=torch.float32, pin_memory=True)
+            self.slot_lock = ["/tmp/" + self.ring_name + "_" + str(i) + "_" + str(rank)  for i in range(ring_size)]
+        else:
+            self.stream = None
+            self.pinned_tensor = None
+            self.slot_lock = ["/tmp/" + self.ring_name + "_" + str(i) + "_" + str(rank // sampler_per_runner) for i in range(ring_size)]
+            if self.row_wise == False:
+                self.slot_locks = [["/tmp/" + self.ring_name + "_" + str(i) + "_" + str(r) for i in range(ring_size)] for r in range(self.tp)]
+        self.shm, self.nel = self.create_shm()
+        if self.row_wise == True:
+            self.data_channel = np.ndarray((ring_size, self.batch, vocab), dtype=np.float32, buffer=self.shm.buf)
+        else:
+            self.data_channel = np.ndarray((ring_size, vocab * self.batch), dtype=np.float32, buffer=self.shm.buf)
+        self.meta_channel = np.ndarray((ring_size,), dtype=np.uint64, buffer=self.nel.buf)
+        self.data_channel.setflags(write=True)
+        self.meta_channel.setflags(write=True)
+        self.data_numel   = [0] * ring_size
+        self.tag = 456
+        
+        # if self.ring_head == True:
+        #     self.bench()
+    
+    def __str__(self) -> str:
+        if self.row_wise == True:
+            msg = f"BICL: {self.ring_name}={self.ring_size}x{self.batch}x{self.vocab}x{self.elem_size} Producer={self.ring_head} [{self.rank}/{self.size}]"
+        else:
+            msg = f"BICL: {self.ring_name}={self.ring_size}x{self.vocab}x{self.batch}x{self.elem_size} Producer={self.ring_head} [{self.rank}/{self.size}]"
+        return msg
+    
+    def bench_row(self):
+        logits = torch.empty((1024, self.vocab), dtype=torch.float32, device='cuda')
+        start = self.rank * self.batch
+        end = self.rank * self.batch + self.batch
+        t0 = time.perf_counter()
+        iteration = 100
+        for i in range(iteration):
+            if i == 1:
+                t1 = time.perf_counter()
+            logits_shm = torch.from_numpy(self.data_channel[self.curr_slot][start:end])
+            temp = self.pinned_tensor[start:end]
+            temp.copy_(logits[start:end], non_blocking=True)
+            torch.cuda.synchronize()
+            logits_shm.copy_(temp)
+        t2 = time.perf_counter()
+        print(f"{CO_GREEN}[{self.rank}] --------------------- Benchmark: {(t2 - t0)/iteration * 1000:.2f}ms {(t2 - t1)/iteration * 1000:.2f}ms ---------------------{CO_RESET}")
+
+        t0 = time.perf_counter()
+        for i in range(iteration):
+            if i == 1:
+                t1 = time.perf_counter()
+            logits_shm = torch.from_numpy(self.data_channel[self.curr_slot][start:end])
+            with torch.cuda.stream(self.stream):
+                logits_shm.copy_(logits[start:end], non_blocking=True)
+            self.stream.synchronize()
+        t2 = time.perf_counter()
+        print(f"{CO_GREEN}[{self.rank}] --------------------- Benchmark: {(t2 - t0)/iteration * 1000:.2f}ms {(t2 - t1)/iteration * 1000:.2f}ms ---------------------{CO_RESET}")
+
+    def check_shm(self):
+        while True:
+            # The ring lock file must be cleaned up manually before the program starts.
+            if os.path.exists(self.slot_lock[-1]):
+                time.sleep(0.1)
+                break
+            else:
+                time.sleep(0.5)
+
+    def create_shm(self):
+        shm = None
+        if self.ring_head == False:
+            self.check_shm()
+        with open(self.ring_lock, "a+") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            try:
+                try:
+                    shm = shared_memory.SharedMemory(name=self.ring_name, create=False)
+                    if shm.size != self.ring_size * self.slot_size * self.elem_size:
+                        shm.close()
+                        shm.unlink()
+                        shm = shared_memory.SharedMemory(create=True, size=self.ring_size * self.slot_size * self.elem_size, name=self.ring_name)
+                except FileNotFoundError:
+                    shm = shared_memory.SharedMemory(create=True, size=self.ring_size * self.slot_size * self.elem_size, name=self.ring_name)
+                try:
+                    nel = shared_memory.SharedMemory(name=self.ring_meta, create=False)
+                    if nel.size != self.ring_size * 8:
+                        nel.close()
+                        nel.unlink()
+                        nel = shared_memory.SharedMemory(create=True, size=self.ring_size * 8, name=self.ring_meta)
+                except FileNotFoundError:
+                    nel = shared_memory.SharedMemory(create=True, size=self.ring_size * 8, name=self.ring_meta)
+            finally:
+                if self.ring_head == True:
+                    for sl in self.slot_lock:
+                        open(sl, "w").close()
+                if self.ring_head == True:
+                    self.slot_lock = [open(sl, 'r') for sl in self.slot_lock]
+                    fcntl.flock(self.slot_lock[0], fcntl.LOCK_EX)
+                else:
+                    if self.row_wise == True:
+                        self.slot_lock = [open(sl, 'r') for sl in self.slot_lock]
+                    else:
+                        self.slot_locks = [[open(sl, 'r') for sl in ll] for ll in self.slot_locks]
+                        self.slot_lock  = self.slot_locks[self.rank//self.sampler_per_runner]
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+        
+        return shm, nel
+    
+    def dump(self, logits):
+        next_slot = (self.curr_slot + 1) % self.ring_size
+        try:
+            fcntl.flock(self.slot_lock[next_slot], fcntl.LOCK_EX)
+        except Exception:
+            raise RuntimeError(f"Failed to reserve the next slot!")
+        
+        if logits is None:
+            self.meta_channel[self.curr_slot] = 0
+            fcntl.flock(self.slot_lock[self.curr_slot], fcntl.LOCK_UN)
+            self.curr_slot = next_slot
+            return
+
+        shape = logits.shape
+        if self.row_wise == True:
+            batch_per_rank = max((shape[0] + self.tp - 1) // self.tp, self.min_batch_per_rank)
+            start = self.rank * batch_per_rank
+            if start >= shape[0]:
+                self.meta_channel[self.curr_slot] = shape[0]
+                fcntl.flock(self.slot_lock[self.curr_slot], fcntl.LOCK_UN)
+                self.curr_slot = next_slot
+                return
+
+            end   = min(start + batch_per_rank, shape[0])
+            logits_shm = torch.from_numpy(self.data_channel[self.curr_slot][start:end])
+            
+            with torch.cuda.stream(self.stream):
+                logits_shm.copy_(logits[start:end], non_blocking=True)
+            self.stream.synchronize()
+            
+            self.meta_channel[self.curr_slot] = shape[0]
+        else:
+            logits_shm = torch.from_numpy(self.data_channel[self.curr_slot])
+            offset = self.rank*logits.numel()
+            view_shm = logits_shm[offset:offset+logits.numel()].reshape(shape[0], shape[1])
+            # t_s = time.perf_counter()
+            with torch.cuda.stream(self.stream):
+                view_shm.copy_(logits, non_blocking=True)
+            self.stream.synchronize()
+            # t_e = time.perf_counter()
+            # if self.rank == 0:
+            #     print(f"shape={view_shm.shape} t={t_e-t_s}")
+            self.meta_channel[self.curr_slot] = shape[0] + (shape[1] << 32)
+        fcntl.flock(self.slot_lock[self.curr_slot], fcntl.LOCK_UN)
+        self.curr_slot = next_slot
+    
+    def load(self):
+        if self.row_wise == True:
+            fcntl.flock(self.slot_lock[self.curr_slot], fcntl.LOCK_SH)
+            shape_0 = self.meta_channel[self.curr_slot]
+            ret = None
+            start, end = 0, 0
+            if shape_0 > 0:
+                batch_per_rank = max(int((shape_0 + self.tp - 1) // self.tp), self.min_batch_per_rank)
+                offset = int(batch_per_rank * (self.rank // self.sampler_per_runner))
+                batch_per_sampler = int((batch_per_rank + self.sampler_per_runner - 1) // self.sampler_per_runner)
+                start = int(offset + batch_per_sampler * (self.rank % self.sampler_per_runner))
+                
+                end_1 = int(min(offset + batch_per_rank, shape_0))
+                end   = min(end_1, start + batch_per_sampler)
+                
+                if end > start:
+                    ret = torch.from_numpy(self.data_channel[self.curr_slot][start:end])
+            
+            fcntl.flock(self.slot_lock[self.curr_slot], fcntl.LOCK_UN)
+            self.curr_slot = (self.curr_slot + 1) % self.ring_size
+        else:
+            for r in range(self.tp):
+                fcntl.flock(self.slot_locks[r][self.curr_slot], fcntl.LOCK_SH)
+                
+            shape_0 = self.meta_channel[self.curr_slot] & 0xffffffff
+            shape_1 = (self.meta_channel[self.curr_slot] & 0xffffffff00000000) >> 32
+            ret = None
+            start, end = 0, 0
+            if shape_0 > 0:
+                batch_per_rank = max(int((shape_0 + self.tp - 1) // self.tp), self.min_batch_per_rank)
+                offset = int(batch_per_rank * (self.rank // self.sampler_per_runner))
+                batch_per_sampler = int((batch_per_rank + self.sampler_per_runner - 1) // self.sampler_per_runner)
+                start = int(offset + batch_per_sampler * (self.rank % self.sampler_per_runner))
+                
+                end_1 = int(min(offset + batch_per_rank, shape_0))
+                end   = min(end_1, start + batch_per_sampler)
+                if end > start:
+                    ret = torch.from_numpy(self.data_channel[self.curr_slot][0:shape_0*shape_1*self.tp]).reshape(shape_0, -1)[start:end,:]
             for r in range(self.tp):
                 fcntl.flock(self.slot_locks[r][self.curr_slot], fcntl.LOCK_UN)
             self.curr_slot = (self.curr_slot + 1) % self.ring_size

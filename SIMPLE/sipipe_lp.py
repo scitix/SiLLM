@@ -48,7 +48,7 @@ class SiPipeLogitsProcessor(LogitsProcessor):
         # if logits is not None:
         #     logits = logits[..., :self.org_vocab_size]
         
-        logits = logits.t()
+        logits = logits.transpose(0,1).contiguous()
         
         return logits
     

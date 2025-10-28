@@ -30,10 +30,10 @@ bico_port                    = 56743
 # - `is_sampler` is set by the worker to indicate whether it is a sampler process.
 # - `sampler_per_gpu` and `sampler_per_host` are assigned by the controller to control sampler placement.
 enable_cpu_sampling          = True
-row_wise_sampling            = True
+row_wise_sampling            = False
 async_step                   = 1        # 0 or 1
 max_cpu_cores                = os.cpu_count() - 32 # Maximum number of CPU cores allocated for sampling
-min_cpu_samplers             = 8        # Minimum number of CPU samplers; each gets max_cpu_cores / min_cpu_samplers cores
+min_cpu_samplers             = 16        # Minimum number of CPU samplers; each gets max_cpu_cores / min_cpu_samplers cores
 is_sampler                   = False    # set by worker
 sampler_per_gpu              = -1       # set by worker
 sampler_per_host             = -1       # set by worker

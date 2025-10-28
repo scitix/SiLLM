@@ -10,7 +10,7 @@ import vllm.sipipe_config as sipipe
 import vllm.sipipe_sampler as sipipe_sampler
 from vllm.sipipe_input_batch import SiPipeRequestManager, ScaledTensor
 from vllm.sipipe_comm import BICI
-from vllm.sipipe_comm import BICL
+from vllm.sipipe_comm import BICL, BICT
 from vllm.sipipe_comm import BICOClient
 from vllm.sipipe_comm import SAT
 from vllm.sipipe_profiler import Profiler
@@ -39,6 +39,7 @@ from vllm.attention import AttentionType, get_attn_backend
 from vllm.attention.layer import Attention
 from vllm.config import CompilationLevel, VllmConfig
 from vllm.distributed.parallel_state import get_pp_group, graph_capture
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import set_forward_context
 from vllm.inputs import INPUT_REGISTRY
 from vllm.logger import init_logger
@@ -68,6 +69,8 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+import random
+
 if TYPE_CHECKING:
     import xgrammar as xgr
 
@@ -78,6 +81,386 @@ else:
 logger   = init_logger(__name__)
 CO_GREEN = "\033[32m"
 CO_RESET = "\033[0m"
+
+hit = 0
+total_sampled = 0
+
+from typing import Optional, Tuple, Dict, Any
+
+def topk_probs(
+    logits: torch.Tensor,                 # [B,V] / [V,B] / [V] / [1,V] / [V,1]
+    hot_vocab: Optional[torch.Tensor] = None,  # [V]：局部→全局 id（可选）
+    k: int = 5,
+    return_tensor: bool = False,
+    print_result: bool = True,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """
+    自适应判断 logits 的 batch 维与 vocab 维（B≪V）：
+      - 若是一维 => 视作 [1,V]
+      - 若是二维 => 选择 “较大的一维”为 vocab 维，“较小的一维”为 batch 维
+      - 也支持 [1,V] / [V,1] 情况
+    在 vocab 维做 softmax 与 top-k；返回/打印每个 batch 的 top-k (id, prob)。
+    当 hot_vocab 提供时，会把局部 id 映射为全局 id。
+    返回 (ids, probs) 形状均为 [B,k]（当 return_tensor=True 时）。
+    """
+    # --- 规范形状并确定 vocab 维 ---
+    if logits.dim() == 1:
+        # [V] -> [1,V]
+        logits = logits.unsqueeze(0)
+        dim_vocab = 1
+    elif logits.dim() == 2:
+        s0, s1 = logits.shape
+        if s0 == 1 and s1 >= 1:                # [1,V]
+            dim_vocab = 1
+        elif s1 == 1 and s0 >= 1:              # [V,1]
+            dim_vocab = 0
+        else:
+            # 选择更大的维度作为 vocab 维（B≪V 的假设）
+            dim_vocab = 0 if s0 >= s1 else 1
+    else:
+        raise ValueError("logits must be 1-D or 2-D")
+
+    # 计算 B、V
+    B = logits.shape[1 - dim_vocab]
+    V = logits.shape[dim_vocab]
+    k = min(k, V)
+
+    # --- softmax（在 vocab 维） ---
+    probs = torch.softmax(logits.float(), dim=dim_vocab)
+
+    # --- top-k（在 vocab 维） ---
+    top_p, top_idx = torch.topk(probs, k=k, dim=dim_vocab)  # 形状：将 vocab 维替换为 k
+
+    # 统一输出为 [B,k]
+    if dim_vocab == 1:
+        # 输入形如 [B,V]，现在 top_* 形如 [B,k]
+        ids_local = top_idx
+        probs_top = top_p
+    else:
+        # 输入形如 [V,B]，现在 top_* 形如 [k,B] -> 转为 [B,k]
+        ids_local = top_idx.transpose(0, 1).contiguous()
+        probs_top = top_p.transpose(0, 1).contiguous()
+
+    # --- 映射到全局 id（若提供） ---
+    if hot_vocab is not None:
+        if hot_vocab.dim() != 1 or hot_vocab.numel() != V:
+            raise ValueError(f"hot_vocab must be 1-D with length==V ({V}), got {tuple(hot_vocab.shape)}")
+        # ids_local 的每个元素是 vocab 维上的局部下标
+        ids_global = hot_vocab.to(ids_local.device)[ids_local]
+    else:
+        ids_global = ids_local  # 直接返回局部 id
+
+    # --- 打印 ---
+    if print_result:
+        for b in range(B):
+            print(f"Batch {b}:")
+            for r in range(k):
+                loc = int(ids_local[b, r].item())
+                gid = int(ids_global[b, r].item())
+                p   = float(probs_top[b, r].item())
+                if hot_vocab is None:
+                    print(f"  {r+1}. id={loc:<8d} prob={p:.6f}")
+                else:
+                    print(f"  {r+1}. local={loc:<6d} → global={gid:<8d} prob={p:.6f}")
+
+    return (ids_global, probs_top) if return_tensor else None
+
+class SimpleMeter:
+    """基于1D序列重合的累计计数器（pred/gold均无重复，允许空张量）。"""
+    def __init__(self):
+        self.tp = 0
+        self.fp = 0
+        self.fn = 0
+
+    @torch.no_grad()
+    def update(self, predict: torch.Tensor, gold: torch.Tensor):
+        # 扁平化并转long，支持空张量
+        p = predict.reshape(-1).to(dtype=torch.long)
+        g = gold.reshape(-1).to(dtype=torch.long)
+
+        # TP: 预测中被命中的元素个数
+        tp = int(torch.isin(p, g).sum().item()) if p.numel() and g.numel() else 0
+        fp = int(p.numel() - tp)
+        fn = int(g.numel() - tp)
+
+        self.tp += tp
+        self.fp += fp
+        self.fn += fn
+
+    def report(self):
+        prec_den = self.tp + self.fp
+        rec_den  = self.tp + self.fn
+        accuracy = (self.tp / prec_den) if prec_den > 0 else 0.0  # = precision
+        recall   = (self.tp / rec_den)  if rec_den  > 0 else 0.0
+        print({
+            "accuracy": accuracy,   # 这里的“准确率”=precision
+            "recall": recall,
+            "tp": self.tp, "fp": self.fp, "fn": self.fn
+        })
+
+    def reset(self):
+        self.tp = self.fp = self.fn = 0
+        
+
+def eval_hot_sampling(
+    hot_tokens:  torch.Tensor,        # [N]  或 [N,1]
+    full_tokens: torch.Tensor,        # [N]  或 [N,1]
+    hot_vocab:   torch.Tensor,        # [K]  热词表，全局 id，需在同一 device
+    ignore_id:   Optional[int] = -1,  # 忽略占位；若不需忽略写 None
+):
+    """
+    打印：
+      • Hot-vs-Full 正确率
+      • 错误样本里 full token 落在热词表的占比
+      • 前几个错误样本的 (idx, hot, full, in_hot_vocab)
+    返回字典方便后续记录
+    """
+    hot  = hot_tokens.view(-1)
+    full = full_tokens.view(-1)
+    assert hot.shape == full.shape, "hot/full shape mismatch"
+
+    # ① 有效位置掩码
+    mask_valid = torch.ones_like(full, dtype=torch.bool)
+    if ignore_id is not None:
+        mask_valid &= (hot != ignore_id) & (full != ignore_id)
+
+    # ② 正确 / 错误掩码
+    mask_correct = (hot == full) & mask_valid
+    mask_wrong   = (~mask_correct) & mask_valid
+
+    correct_cnt = int(mask_correct.sum())
+    total_cnt   = int(mask_valid.sum())
+    acc = correct_cnt / total_cnt if total_cnt else 0.0
+
+    # ③ 在错误中检查 full token 是否在热词表
+    if mask_wrong.any():
+        # 用 tensor.isin (PyTorch 2.0+)；若版本较早可用 set/字典
+        in_hot = torch.isin(full[mask_wrong], hot_vocab)
+        covered_cnt = int(in_hot.sum())
+        wrong_cnt   = int(mask_wrong.sum())
+        cover_ratio = covered_cnt / wrong_cnt
+    else:
+        covered_cnt = wrong_cnt = 0
+        cover_ratio = 0.0
+
+    # ④ 打印概要
+    # print(f"Hot-vs-Full accuracy       : {acc:.4%} ({correct_cnt}/{total_cnt})")
+    # print(f"Wrong cases covered by H   : {cover_ratio:.4%} ({covered_cnt}/{wrong_cnt})")
+    
+    global total_sampled, hit
+    total_sampled += total_cnt
+    hit += correct_cnt
+
+    # print(f"Hot-vs-Full accuracy: {acc:.4%}  ({correct_cnt}/{total_cnt})")
+    print(f"Hot-vs-Full overall accuracy: {hit/total_sampled:.4%}  ({hit}/{total_sampled})")
+
+    # ⑤ 打印前几个错误样本
+    if wrong_cnt:
+        idx_wrong = torch.nonzero(mask_wrong, as_tuple=False).squeeze(1)
+        k = min(10, wrong_cnt)
+        sample_idx = idx_wrong[:k]
+        sample_inH = torch.isin(full[sample_idx], hot_vocab)
+        rows = list(zip(
+            sample_idx.tolist(),
+            hot[sample_idx].tolist(),
+            full[sample_idx].tolist(),
+            sample_inH.tolist()))
+        print("First mismatches (idx, hot, full, in_hot_vocab):")
+        for r in rows:
+            print("  ", r)
+            
+        inH_cnt = sample_inH.sum()
+        return wrong_cnt, idx_wrong
+
+    return 0, torch.empty(0) 
+
+import os, re
+from pathlib import Path
+from typing import List, Tuple, Union
+
+Coord = Union[int, Tuple[int, ...]]     # 支持扁平 idx 或多维坐标
+
+class LogitsDebugger:
+    """
+    轻量日志器：
+      1. save_logits(tensor, step, tag):     保存 logits ->  {tag}_step{step}.pt
+      2. diff_logits(tensor, ref_path, idx): 打印 / 返回 指定 idx 的差值
+    """
+
+    def __init__(self, dump_dir: str | Path = "/root/logits_dumps"):
+        self.dump_dir = Path(dump_dir)
+        self.dump_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------- 1. 保存 ----------
+    def save_logits(self,
+                    logits: torch.Tensor,
+                    step:   int,
+                    tag:    str = "hot") -> Path:
+        """
+        logits: 任意形状 / dtype / device
+        step  : 迭代/step 号
+        tag   : 描述符，如 "hot" / "full" / "after_penalty"
+        """
+        tag_clean = re.sub(r"[^\w\-]", "_", tag)      # 防止奇怪字符
+        fname = f"{tag_clean}_step{step}.pt"
+        path  = self.dump_dir / fname
+        torch.save({
+            "logits": logits.detach().cpu(),          # 存 CPU fp32 更通用
+            "step":   step,
+            "tag":    tag,
+            "shape":  tuple(logits.shape),
+            "dtype":  str(logits.dtype)
+        }, path)
+        print(f"[LogitsDebugger] saved to {path}")
+        return path
+
+    # ---------- 2. 对比 ----------
+    def diff_logits(self,
+                    logits: torch.Tensor,
+                    step: int,
+                    tag: Optional[str] = None,
+                    atol: float = 1e-6,
+                    rtol: float = 1e-5,
+                    topk: int = 10,
+                    summary_only: bool = False) -> Dict[str, Any]:
+        """
+        与 dump_dir 中 step 对应的 .pt 做全量对比（自动选基准文件）。
+        - tag: 可选，若提供则优先匹配该 tag。
+        - atol/rtol: torch.isclose 容差，统计“不一致元素”。
+        - topk: 打印/返回最大的 K 个差异。
+        - summary_only: 仅打印汇总不列出 topk。
+        返回：包含路径、误差统计、前 K 大差异坐标等的字典。
+        """
+        # ref_path = self._resolve_ref_path(step, logits.shape, tag)
+        
+        tag_clean = re.sub(r"[^\w\-]", "_", tag)      # 防止奇怪字符
+        fname = f"{tag_clean}_step{step}.pt"
+        ref_path  = self.dump_dir / fname
+        if ref_path is None:
+            raise FileNotFoundError(
+                f"No dump found for step={step} in {self.dump_dir} "
+                f"(tag={tag or 'ANY'})."
+            )
+
+        ref_obj = torch.load(ref_path, map_location="cpu")
+        ref = ref_obj["logits"]
+
+        cur = logits.detach().cpu().to(torch.float32)
+        ref = ref.to(torch.float32)
+
+        if cur.shape != ref.shape:
+            # raise ValueError(f"shape mismatch: cur {cur.shape} vs ref {ref.shape} @ {ref_path}")
+            print(f"shape mismatch: cur {cur.shape} vs ref {ref.shape} @ {ref_path}")
+            return
+
+        diff = cur - ref
+        abs_diff = diff.abs().view(-1)
+        numel = abs_diff.numel()
+
+        # 统计
+        max_abs, max_idx_flat = torch.max(abs_diff, dim=0)
+        unraveled = torch.unravel_index(max_idx_flat, cur.shape)
+        max_pos = tuple(int(i) for i in unraveled)
+        l2 = torch.linalg.vector_norm(diff).item()
+        mae = abs_diff.mean().item()
+
+        close_mask = torch.isclose(cur, ref, atol=atol, rtol=rtol, equal_nan=True)
+        n_close = int(close_mask.sum().item())
+        n_bad = numel - n_close
+        bad_ratio = n_bad / numel if numel else 0.0
+
+        # Top-K 差异
+        topk = min(topk, numel)
+        if topk > 0 and not summary_only:
+            top_vals, top_idx = torch.topk(abs_diff, k=topk, largest=True, sorted=True)
+            top_coords, top_cur, top_ref, top_d = [], [], [], []
+            for i in range(topk):
+                idx_flat = int(top_idx[i].item())
+                coords = tuple(int(j) for j in torch.unravel_index(torch.tensor(idx_flat), cur.shape))
+                top_coords.append(coords)
+                top_cur.append(float(cur[coords].item()))
+                top_ref.append(float(ref[coords].item()))
+                top_d.append(float((cur[coords] - ref[coords]).item()))
+        else:
+            top_coords = top_cur = top_ref = top_d = []
+
+        # 打印
+        print(f"[LogitsDebugger] compare step={step}  file={ref_path.name}")
+        print(f"  shape={tuple(cur.shape)}  dtype_cur={logits.dtype}  dtype_ref={ref_obj.get('dtype')}")
+        print(f"  max|diff|={max_abs:.6e} at {max_pos}")
+        print(f"  L2={l2:.6e}  MAE={mae:.6e}")
+        print(f"  not close (rtol={rtol}, atol={atol}): {n_bad}/{numel} ({bad_ratio:.4%})")
+
+        if not summary_only and top_coords:
+            print("  Top-K diffs (coord, cur, ref, diff):")
+            for c, vc, vr, vd in zip(top_coords, top_cur, top_ref, top_d):
+                print(f"    {c}: {vc:+.6e}  {vr:+.6e}  ({vd:+.6e})")
+
+        return {
+            "ref_path": str(ref_path),
+            "shape": tuple(cur.shape),
+            "max_abs": float(max_abs.item()),
+            "max_pos": max_pos,
+            "l2": l2,
+            "mae": mae,
+            "not_close": n_bad,
+            "total": numel,
+            "bad_ratio": bad_ratio,
+            "tol": {"rtol": rtol, "atol": atol},
+            "top_coords": top_coords,
+            "top_cur": top_cur,
+            "top_ref": top_ref,
+            "top_diff": top_d,
+        }
+
+    # ---------- 内部：按 step 解析参考文件 ----------
+    def _resolve_ref_path(self, step: int, shape, tag: Optional[str]) -> Optional[Path]:
+        """
+        在 dump_dir 中解析出给定 step 的参考文件：
+          1) 若 tag 给定，先按 tag 精确匹配；
+          2) 否则选 shape 匹配的；若仍多于 1 个，选最近修改。
+        """
+        pattern = f"*step{step}.pt"
+        cands = list(self.dump_dir.glob(pattern))
+        if not cands:
+            return None
+
+        # 1) tag 优先
+        if tag is not None:
+            tag_clean = re.sub(r"[^\w\-]", "_", tag)
+            tagged = [p for p in cands if p.name.startswith(f"{tag_clean}_")]
+            if len(tagged) == 1:
+                return tagged[0]
+            elif len(tagged) > 1:
+                # 从多候选中挑 shape 匹配的
+                for p in tagged:
+                    try:
+                        sh = tuple(torch.load(p, map_location="cpu").get("shape", ()))
+                        if sh == tuple(shape):
+                            return p
+                    except Exception:
+                        pass
+                # 若无 shape 匹配，取最近修改
+                return max(tagged, key=lambda p: p.stat().st_mtime)
+
+        # 2) 无 tag 或未挑出：按 shape 过滤
+        shape_matched = []
+        for p in cands:
+            try:
+                sh = tuple(torch.load(p, map_location="cpu").get("shape", ()))
+                if sh == tuple(shape):
+                    shape_matched.append(p)
+            except Exception:
+                continue
+
+        if len(shape_matched) == 1:
+            return shape_matched[0]
+        if len(shape_matched) > 1:
+            return max(shape_matched, key=lambda p: p.stat().st_mtime)
+
+        # 3) 回退：挑最近修改的
+        return max(cands, key=lambda p: p.stat().st_mtime)
+
 
 class SiPipeRunner(GPUModelRunner):
     # Flag to skip base class initialization on the first construction
@@ -171,6 +554,8 @@ class SiPipeRunner(GPUModelRunner):
         self.hidden_size            = self.model_config.get_hidden_size()
         self.device                 = device
         model_config                = self.model_config
+        self.start = None
+        self.end = None
         
         self.max_concurrent_batches = vllm_config.parallel_config.pipeline_parallel_size + sipipe.extra_stage
         ring_head = False
@@ -214,7 +599,8 @@ class SiPipeRunner(GPUModelRunner):
             sipipe.is_sampler = True
             self.pin_memory = False
             logger.info(f"{CO_GREEN}Skipping the initialization for the CPU sampler.{CO_RESET}")
-
+            
+            self.recorder = SimpleMeter()
             self.requests: dict[str, CachedRequestState] = {}
             self.input_batch = None
             self.uses_mrope = model_config.uses_mrope
@@ -231,6 +617,7 @@ class SiPipeRunner(GPUModelRunner):
             # self.input_batch.init_ring(self.parallel_config.pipeline_parallel_size + 4)
             self.ring.set_group(None, -1, -1, sipipe.rank)
             self.logits = BICL(
+                "sipipe_hidden",
                 self.ring.ring_size,
                 vllm_config.scheduler_config.max_num_seqs,
                 vllm_config.model_config.get_vocab_size(),
@@ -241,6 +628,45 @@ class SiPipeRunner(GPUModelRunner):
                 vllm_config.parallel_config.tensor_parallel_size,
                 sipipe.sampler_per_gpu,
                 sipipe.row_wise_sampling
+            )
+            # self.lt = BICT(
+            #     "sipipe_transpose",
+            #     self.ring.ring_size,
+            #     vllm_config.scheduler_config.max_num_seqs,
+            #     vllm_config.model_config.get_vocab_size(),
+            #     sipipe.shm_lock,
+            #     False,
+            #     sipipe.rank - vllm_config.parallel_config.world_size,
+            #     sipipe.size - vllm_config.parallel_config.world_size,
+            #     vllm_config.parallel_config.tensor_parallel_size,
+            #     sipipe.sampler_per_gpu,
+            #     sipipe.row_wise_sampling
+            # )
+            self.ex = BICL(
+                "sipipe_ex",
+                self.ring.ring_size,
+                vllm_config.scheduler_config.max_num_seqs,
+                vllm_config.model_config.get_vocab_size(),
+                sipipe.shm_lock,
+                False,
+                sipipe.rank - vllm_config.parallel_config.world_size,
+                sipipe.size - vllm_config.parallel_config.world_size,
+                vllm_config.parallel_config.tensor_parallel_size,
+                sipipe.sampler_per_gpu,
+                True
+            )
+            self.lse = BICL(
+                "sipipe_lse",
+                self.ring.ring_size,
+                vllm_config.scheduler_config.max_num_seqs,
+                2,
+                sipipe.shm_lock,
+                False,
+                sipipe.rank - vllm_config.parallel_config.world_size,
+                sipipe.size - vllm_config.parallel_config.world_size,
+                vllm_config.parallel_config.tensor_parallel_size,
+                sipipe.sampler_per_gpu,
+                True
             )
             logger.info(f"${CO_GREEN}[{sipipe.rank}] {self.logits}{CO_RESET}")
             self.client = BICOClient(sipipe.bico_ip, sipipe.bico_port)
@@ -255,6 +681,7 @@ class SiPipeRunner(GPUModelRunner):
                 logger.info(f"{CO_GREEN}[rank={get_pp_group().rank}, local={get_pp_group().local_rank}] is forwarder, pred_rank={pred_rank}, succ_rank={succ_rank}{CO_RESET}")
             if get_pp_group().is_last_rank:
                 self.logits = BICL(
+                    "sipipe_hidden",
                     self.ring.ring_size,
                     vllm_config.scheduler_config.max_num_seqs,
                     vllm_config.model_config.get_vocab_size(),
@@ -266,9 +693,50 @@ class SiPipeRunner(GPUModelRunner):
                     sipipe.sampler_per_gpu,
                     sipipe.row_wise_sampling
                 )
+                # self.lt = BICT(
+                #     "sipipe_transpose",
+                #     self.ring.ring_size,
+                #     vllm_config.scheduler_config.max_num_seqs,
+                #     vllm_config.model_config.get_vocab_size(),
+                #     sipipe.shm_lock,
+                #     True,
+                #     get_tp_group().local_rank % vllm_config.parallel_config.tensor_parallel_size,
+                #     vllm_config.parallel_config.tensor_parallel_size,
+                #     vllm_config.parallel_config.tensor_parallel_size,
+                #     sipipe.sampler_per_gpu,
+                #     sipipe.row_wise_sampling
+                # )
+                self.ex = BICL(
+                    "sipipe_ex",
+                    self.ring.ring_size,
+                    vllm_config.scheduler_config.max_num_seqs,
+                    vllm_config.model_config.get_vocab_size(),
+                    sipipe.shm_lock,
+                    True,
+                    get_tp_group().local_rank % vllm_config.parallel_config.tensor_parallel_size,
+                    vllm_config.parallel_config.tensor_parallel_size,
+                    vllm_config.parallel_config.tensor_parallel_size,
+                    sipipe.sampler_per_gpu,
+                    True
+                )
+                self.lse = BICL(
+                    "sipipe_lse",
+                    self.ring.ring_size,
+                    vllm_config.scheduler_config.max_num_seqs,
+                    2,
+                    sipipe.shm_lock,
+                    True,
+                    get_tp_group().local_rank % vllm_config.parallel_config.tensor_parallel_size,
+                    vllm_config.parallel_config.tensor_parallel_size,
+                    vllm_config.parallel_config.tensor_parallel_size,
+                    sipipe.sampler_per_gpu,
+                    True
+                )
+                self.exspace = torch.empty((512, 200000), dtype=torch.float32, device=self.device)
                 logger.info(f"{CO_GREEN}[{sipipe.rank}] {self.logits}{CO_RESET}")
             else:
                 self.logits = None
+                self.ex = None
     
     def _init_worker_post(self, vllm_config, device):
         if device.type == "cpu":
@@ -668,7 +1136,16 @@ class SiPipeRunner(GPUModelRunner):
         if sipipe.async_step > 0:
             self.gi_advance()
 
+        self.sampler.q, _, _ = self.ex.load()
+        # self.end = time.perf_counter()
+        # if self.start != None:
+        #     print("sleep time: ", self.end - self.start)
         logits, sipipe.logits_start, sipipe.logits_end = self.logits.load()
+        lse, _, _ = self.lse.load() 
+        # self.sampler.lt, _, _ = self.lt.load()
+        if lse is not None:
+            self.sampler.lse, self.sampler.m = lse.unbind(dim=1) 
+        # self.sampler.lt, _, _ = self.lt.load()
         # self.profiler.debug(f"iter={self.gi} [{sipipe.logits_start}:{sipipe.logits_end}]")
         # if logits is None:
         #     self.profiler.debug(f"{logits}")
@@ -695,10 +1172,19 @@ class SiPipeRunner(GPUModelRunner):
         sampling_metadata = input_batch.sampling_metadata
 
         if spec_decode_metadata is None:
-            sampler_output = self.sampler(
+            sampler_output, logits_hot = self.sampler(
                 logits=logits,
                 sampling_metadata=sampling_metadata,
             )
+            # scorer_output, logits = self.sampler.score(
+            #     logits=logits,
+            #     sampling_metadata=sampling_metadata,
+            # )
+            # wrongcnt, wrongidx = eval_hot_sampling(sampler_output.sampled_token_ids, scorer_output.sampled_token_ids, self.sampler.hot_vocab)
+            # self.recorder.update(self.sampler.need_full_sample, wrongidx)
+            # self.recorder.report()
+            
+            # sampler_output = scorer_output
         else:
             # TODO(woosuk): Optimize the memory usage.
             bonus_logits = logits[spec_decode_metadata.bonus_logits_indices]
@@ -769,6 +1255,7 @@ class SiPipeRunner(GPUModelRunner):
         )
         self.profiler.lap()
         self.client.send(output)
+        # self.start = time.perf_counter()
         self.profiler.lap()
         self.profiler.dump()
         if sipipe.async_step == 0:
@@ -786,8 +1273,22 @@ class SiPipeRunner(GPUModelRunner):
         if inputs is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
         scheduler_output, input_ids, positions, inputs_embeds, num_input_tokens, attn_metadata, logits_indices, num_scheduled_tokens, spec_decode_metadata = inputs
+        
+        ex = None
+        lse = None
+        if get_pp_group().is_last_rank: 
+            B, V = len(scheduler_output.num_scheduled_tokens), self.model_config.get_vocab_size()
+            ex = self.exspace[:B, :V]
+            ex.exponential_() 
+            if sipipe.enable_cpu_sampling == True:
+                with torch.cuda.device(self.device):
+                    done = torch.cuda.Event(enable_timing=False)  # 只做栅栏，不计时更轻量
+                    torch.cuda.current_stream().record_event(done)
+                done.synchronize()
+                self.ex.dump(ex)
 
         batch_size = self.size_batch.get()
+        
         # batch_size = scheduler_output.total_num_scheduled_tokens
         if not get_pp_group().is_first_rank:
             # Method 1:
@@ -862,15 +1363,85 @@ class SiPipeRunner(GPUModelRunner):
             get_pp_group().send_tensor_dict(hidden_states.tensors,
                                             all_gather_group=get_tp_group())
             logits = None
+            ex = None
+            lse = None
         else:
             sample_hidden_states = hidden_states[logits_indices]
             logits = self.model.compute_logits(sample_hidden_states, None)
+            if not sipipe.row_wise_sampling:
+                lse = self.zall_allreduce(logits)
+            else:
+                lse = self.zall_single(logits)
+            with torch.cuda.device(self.device):
+                done = torch.cuda.Event(enable_timing=False)  # 只做栅栏，不计时更轻量
+                torch.cuda.current_stream().record_event(done)
+            done.synchronize()
+            
             
         # self.profiler.debug(f"{logits.shape} {logits}")
         if sipipe.enable_cpu_sampling == True:
+            # self.ex.dump(ex)
             self.logits.dump(logits)
+            self.lse.dump(lse)
             self.profiler.lap()
             self.profiler.dump()
             if sipipe.async_step == 0:
                 self.gi_advance()
             return None
+    
+    def zall_allreduce(
+        self,
+        logits_shard: torch.Tensor, # [V/t, B]
+        clamp_min: float = -60.0,
+        use_fp32_accum: bool = True):
+        """
+        logits_shard: [B, V/t] ，每卡本地段（最终 logits：已含温度前处理/惩罚后？→ 建议在“最终 logits”上做）
+        tp_group:     张量并行通信 group（None 则用默认全局组）
+        return: (Z_all: [B], m: [B], lse: [B])  其中 lse = m + log(Z_all)
+        """
+        assert logits_shard.dim() == 2
+
+        # 1) 每卡本地最大值（逐样本）
+        m_local = logits_shard.max(dim=0).values.contiguous()   # [B]
+        if use_fp32_accum:
+            m_local = m_local.float()  # 避免 bf16/fp16 的比较边界抖动
+
+        # 2) 全局最大值（逐样本）
+        torch.distributed.all_reduce(m_local, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().device_group)
+        m = m_local  # [B]
+
+        # 3) 计算稳定化的指数和（仅对本 shard）
+        #    注意：不修改 logits_shard，避免污染上游。
+        x = logits_shard  - m.unsqueeze(0)                 # [B, V/t]
+        if clamp_min is not None:
+            x = torch.clamp_min(x, clamp_min)                   # 避免 exp 下溢为 0
+        if use_fp32_accum and x.dtype != torch.float32:
+            x = x.float()                                       # 以 fp32 累加更稳
+        s_local = torch.exp(x).sum(dim=0).contiguous()          # [B]
+
+        # 4) 全局求和得到 Z_all
+        Z_all = tensor_model_parallel_all_reduce(s_local)       # [B]
+        
+        lse = m + torch.log(Z_all)
+
+        return torch.stack([lse, m], dim=1) 
+    
+    def zall_single(
+        self,
+        logits: torch.Tensor,          # [B, V]（已是“最终 logits”：温度/惩罚后）
+        *,
+        use_fp32_accum: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        返回: (Z_all, m, lse)，均为 [B]。其中 lse = logsumexp(logits, dim=1)，Z_all = exp(lse - m)
+        """
+        assert logits.dim() == 2, f"expect [B,V], got {tuple(logits.shape)}"
+        x = logits
+        if use_fp32_accum and x.dtype != torch.float32:
+            x = x.float()
+
+        # m: 每样本全词最大 logit
+        m = x.max(dim=1).values  # [B]
+
+        lse = torch.logsumexp(x, dim=1)                  # [B]
+        return torch.stack([lse, m], dim=1)
